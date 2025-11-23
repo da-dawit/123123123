@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Trans-RNA: Natural Diffusion Model</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #0f0f12; font-family: 'Segoe UI', sans-serif; color: #e0e0e0; }
+        canvas { display: block; cursor: grab; }
+        canvas:active { cursor: grabbing; }
+        
+        #ui {
+            position: absolute; top: 20px; left: 20px; width: 260px;
+            background: rgba(20, 22, 28, 0.95); padding: 15px;
+            border-radius: 8px; border: 1px solid #333;
+            pointer-events: none; user-select: none;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+            backdrop-filter: blur(8px);
+        }
+        h1 { font-size: 14px; margin: 0 0 10px 0; color: #e67e22; letter-spacing: 1px; text-transform: uppercase; font-weight: 800; }
+        p { font-size: 11px; color: #888; line-height: 1.4; margin-bottom: 10px; }
+        
+        .control-group { margin-bottom: 12px; pointer-events: auto; }
+        label { display: flex; justify-content: space-between; font-size: 10px; color: #aaa; margin-bottom: 4px; font-weight: 600; }
+        input[type=range] { width: 100%; accent-color: #e67e22; cursor: pointer; height: 3px; background: #333; border-radius: 2px; }
+        
+        .metric-box { background: #1a1a1e; padding: 8px; border-radius: 4px; margin-top: 10px; border-left: 2px solid #d900ff; }
+        .metric { display: flex; justify-content: space-between; font-size: 10px; color: #ccc; font-family: monospace; }
+        
+        #energy-container { margin-top: 15px; padding-top:10px; border-top: 1px solid #333; }
+        #energy-graph { width: 100%; height: 60px; background: #111; border: 1px solid #333; margin-top: 5px; }
+        
+        #controls {
+            position: absolute; top: 20px; right: 20px; width: 160px;
+            pointer-events: auto; display: flex; gap: 8px; flex-direction: column;
+        }
+        button {
+            background: #25252a; color: #ccc; border: 1px solid #444;
+            padding: 10px; cursor: pointer; font-family: inherit; font-size: 11px; font-weight: 700;
+            transition: all 0.2s; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.5px;
+        }
+        button:hover { background: #e67e22; color: #fff; border-color: #e67e22; transform: translateY(-1px); }
+        button.primary { background: #e67e22; border-color: #d35400; color: #fff; }
+        
+        .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid #333; }
+        .l-item { display: flex; align-items: center; font-size: 10px; color: #777; }
+        .dot { width: 6px; height: 6px; border-radius: 50%; margin-right: 5px; }
+        
+        #hint { position: absolute; bottom: 20px; width: 100%; text-align: center; font-size: 12px; color: #555; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <div id="ui">
+        <h1>Trans-RNA Dynamics</h1>
+        
+        <div class="control-group">
+            <label>Cytosolic Ribosomes<span id="conc-val">Medium</span></label>
+            <input type="range" id="conc-slider" min="10" max="300" value="80">
+        </div>
+        <div class="control-group">
+            <label>Trans-RNA Affinity (Binding Prob.)<span id="aff-val">High</span></label>
+            <input type="range" id="aff-slider" min="1" max="10" step="0.5" value="5.0">
+        </div>
+
+        <div class="metric-box">
+            <div class="metric"><span>YIELD</span><span id="yield-val" style="color:#d900ff">0</span></div>
+            <div class="metric"><span>ACTIVE</span><span id="active-val">0</span></div>
+        </div>
+        
+        <div id="energy-container">
+            <div class="metric"><span>MECHANICAL STRESS (pN)</span><span id="stress-val" style="color:#ff4444">0</span></div>
+            <canvas id="energy-graph"></canvas>
+        </div>
+        
+        <div class="legend">
+            <div class="l-item"><div class="dot" style="background:#3498db"></div>mRNA</div>
+            <div class="l-item"><div class="dot" style="background:#e67e22"></div>Trans (5')</div>
+            <div class="l-item"><div class="dot" style="background:#f1c40f"></div>Ribo</div>
+            <div class="l-item"><div class="dot" style="background:#d900ff"></div>Protein</div>
+        </div>
+    </div>
+
+    <div id="controls">
+        <button class="primary" onclick="addTransRNA()">+ Inject Trans-RNA</button>
+        <button onclick="resetSim()">Reset</button>
+        <button onclick="togglePause()">Play / Pause</button>
+    </div>
+    
+    <div id="hint">Ribosomes drift randomly. Binding happens only on direct collision with a 5' Cap.</div>
+
+    <canvas id="simCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('simCanvas');
+        const ctx = canvas.getContext('2d');
+        const graphC = document.getElementById('energy-graph');
+        const graphCtx = graphC.getContext('2d');
+
+        let width, height;
+        
+        // --- PHYSICS CONFIG ---
+        const CONFIG = {
+            LINK: 10,
+            BASE_H: 12,
+            FRICTION: 0.92, 
+            STIFFNESS: 0.1, 
+            BROWNIAN: 0.15, 
+            CENTER_FORCE: 0.0015, 
+            REPULSION: 15
+        };
+
+        // --- STATE ---
+        let strands = [];
+        let mRNA = null;
+        let ambientRibosomes = [];
+        let activeRibosomes = [];
+        let freeProteins = [];
+        let isPaused = false;
+        let proteinYield = 0;
+        let stressHistory = new Array(100).fill(0);
+        
+        // Settings
+        let ribosomeCountTarget = 80;
+        let transAffinity = 5.0; // Higher means higher probability to stick on collision
+
+        // Camera
+        let cam = { x: 0, y: 0, zoom: 0.9 };
+        let drag = { active: false, x: 0, y: 0, node: null };
+        let camDrag = { active: false, x: 0, y: 0 };
+
+        // --- CLASSES ---
+
+        class Node {
+            constructor(x, y, id, strand, type='backbone') {
+                this.x = x; this.y = y;
+                this.ox = x; this.oy = y; 
+                this.id = id;
+                this.strand = strand;
+                this.type = type;
+                
+                // Bio tags
+                this.isAUG = false;
+                this.isCoding = false;
+                this.pair = null; 
+                this.isCap = false;
+                this.occupied = false;
+            }
+
+            update() {
+                if (this.type === 'protein') return; 
+
+                let vx = (this.x - this.ox) * CONFIG.FRICTION;
+                let vy = (this.y - this.oy) * CONFIG.FRICTION;
+                this.ox = this.x; this.oy = this.y;
+                
+                vx += (Math.random()-0.5) * CONFIG.BROWNIAN;
+                vy += (Math.random()-0.5) * CONFIG.BROWNIAN;
+
+                // Centering
+                if(this.strand.type === 'mRNA' && this.id === Math.floor(this.strand.nodes.length/2)) {
+                    vx += (0 - this.x) * CONFIG.CENTER_FORCE;
+                    vy += (0 - this.y) * CONFIG.CENTER_FORCE;
+                }
+
+                this.x += vx; this.y += vy;
+            }
+        }
+
+        class Strand {
+            constructor(type) {
+                this.type = type; 
+                this.nodes = [];
+                this.color = type === 'mRNA' ? '#3498db' : '#e67e22';
+            }
+
+            addNode(x, y) {
+                const n = new Node(x, y, this.nodes.length, this);
+                this.nodes.push(n);
+                return n;
+            }
+        }
+
+        class Ribosome {
+            constructor(targetNode, strand) {
+                this.strand = strand;
+                this.index = 0; 
+                this.active = true;
+                this.proteinChain = [];
+                this.state = 'scanning'; 
+                this.scanSpeed = 0.12; 
+                this.color = '#f1c40f';
+                this.stress = 0; 
+                
+                this.strand.nodes[0].occupied = true;
+            }
+
+            update() {
+                if (!this.active) return;
+
+                const idx = Math.floor(this.index);
+                if(idx > 2) this.strand.nodes[0].occupied = false;
+
+                if (idx >= this.strand.nodes.length - 1) {
+                    this.finish();
+                    return;
+                }
+
+                const currNode = this.strand.nodes[idx];
+                
+                // --- JUMPING ---
+                if (this.strand.type === 'trans' && currNode.pair && currNode.pair.strand.type === 'mRNA') {
+                    this.strand = currNode.pair.strand;
+                    this.index = currNode.pair.id;
+                    this.color = '#ffffff';
+                    setTimeout(()=>this.color='#f1c40f', 200);
+                    return; 
+                }
+
+                // --- TRANSLATION ---
+                if (currNode.isCoding) {
+                    this.state = 'translating';
+                    if (Math.random() < 0.05) this.addAminoAcid(currNode);
+                } else {
+                    this.state = 'scanning';
+                }
+
+                // --- TOPOLOGY & STRESS ---
+                let resistance = 0;
+                for(let k=1; k<=4; k++) {
+                    if(idx+k >= this.strand.nodes.length) break;
+                    const nextN = this.strand.nodes[idx+k];
+                    if(nextN.pair) {
+                        const dx = nextN.x - nextN.pair.x;
+                        const dy = nextN.y - nextN.pair.y;
+                        const dist = Math.sqrt(dx*dx+dy*dy);
+                        resistance += (100 / (dist + 1)); 
+                        
+                        if(k<=1) {
+                            const pushX = (nextN.x - currNode.x)*0.5;
+                            const pushY = (nextN.y - currNode.y)*0.5;
+                            nextN.pair.x += pushX; nextN.pair.y += pushY; 
+                            
+                            if(Math.random() > 0.7) {
+                                nextN.pair.pair = null;
+                                nextN.pair = null;
+                                resistance += 50; 
+                            }
+                        }
+                    }
+                }
+                
+                this.stress = resistance;
+                let speed = this.scanSpeed / (1 + resistance * 0.05);
+                this.index += speed;
+
+                this.updateProteinPhysics(currNode);
+            }
+
+            addAminoAcid(rNode) {
+                const p = {
+                    x: rNode.x, y: rNode.y - 10,
+                    ox: rNode.x + (Math.random()-0.5)*2, oy: rNode.y - 10,
+                    id: this.proteinChain.length
+                };
+                this.proteinChain.push(p);
+            }
+
+            updateProteinPhysics(rNode) {
+                if(this.proteinChain.length === 0) return;
+                for(let i=0; i<this.proteinChain.length; i++) {
+                    let p = this.proteinChain[i];
+                    let vx = (p.x - p.ox) * 0.9;
+                    let vy = (p.y - p.oy) * 0.9;
+                    p.ox = p.x; p.oy = p.y;
+                    p.x += vx; p.y += vy - 0.05; 
+                }
+                const last = this.proteinChain[this.proteinChain.length-1];
+                const dx = last.x - rNode.x;
+                const dy = last.y - (rNode.y - 15);
+                last.x -= dx * 0.2; last.y -= dy * 0.2;
+
+                for(let i=0; i<this.proteinChain.length-1; i++) {
+                    const p1 = this.proteinChain[i];
+                    const p2 = this.proteinChain[i+1];
+                    const dist = Math.hypot(p1.x-p2.x, p1.y-p2.y);
+                    const diff = (dist - 5) / dist * 0.5;
+                    const ox = (p1.x-p2.x)*diff;
+                    const oy = (p1.y-p2.y)*diff;
+                    p1.x -= ox; p1.y -= oy; p2.x += ox; p2.y += oy;
+                }
+            }
+
+            draw(ctx) {
+                const n = this.strand.nodes[Math.floor(this.index)];
+                if (!n) return;
+
+                const sx = n.x * cam.zoom + cam.x;
+                const sy = n.y * cam.zoom + cam.y;
+
+                if (this.proteinChain.length > 0) {
+                    ctx.beginPath();
+                    ctx.strokeStyle = '#d900ff';
+                    ctx.lineWidth = 4 * cam.zoom;
+                    ctx.lineCap = 'round';
+                    ctx.lineJoin = 'round';
+                    const p0 = this.proteinChain[0];
+                    ctx.moveTo(p0.x*cam.zoom+cam.x, p0.y*cam.zoom+cam.y);
+                    for(let p of this.proteinChain) ctx.lineTo(p.x*cam.zoom+cam.x, p.y*cam.zoom+cam.y);
+                    ctx.stroke();
+                }
+
+                const nextN = this.strand.nodes[Math.min(this.strand.nodes.length-1, Math.floor(this.index)+1)];
+                const ang = Math.atan2(nextN.y - n.y, nextN.x - n.x);
+
+                ctx.save();
+                ctx.translate(sx, sy);
+                ctx.rotate(ang);
+                ctx.scale(cam.zoom, cam.zoom);
+
+                if (this.stress > 20) {
+                    ctx.shadowColor = '#ff4444';
+                    ctx.shadowBlur = 15;
+                    ctx.fillStyle = '#ffdddd';
+                } else {
+                    ctx.fillStyle = this.color;
+                    ctx.shadowBlur = 0;
+                }
+
+                ctx.beginPath();
+                ctx.arc(0, -10, 12, 0, Math.PI*2);
+                ctx.fill();
+                ctx.fillStyle = '#d4ac0d';
+                ctx.beginPath();
+                ctx.ellipse(0, 6, 10, 6, 0, 0, Math.PI*2);
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            finish() {
+                this.active = false;
+                this.strand.nodes[0].occupied = false;
+                if(this.proteinChain.length > 5) {
+                    proteinYield++;
+                    freeProteins.push({ nodes: this.proteinChain, life: 120 });
+                }
+            }
+        }
+
+        class AmbientRibosome {
+            constructor() {
+                const span = 2000;
+                this.x = (Math.random()-0.5) * span;
+                this.y = (Math.random()-0.5) * span;
+                this.vx = (Math.random()-0.5);
+                this.vy = (Math.random()-0.5);
+            }
+            
+            update() {
+                this.x += this.vx; this.y += this.vy;
+                if(Math.random()<0.1) {
+                    this.vx += (Math.random()-0.5)*0.2;
+                    this.vy += (Math.random()-0.5)*0.2;
+                }
+                this.vx *= 0.99; this.vy *= 0.99;
+                
+                // Respawn if too far
+                if(Math.hypot(this.x, this.y) > 1200) {
+                    this.x = (Math.random()-0.5)*500;
+                    this.y = (Math.random()-0.5)*500;
+                }
+                
+                // --- PHYSICS ONLY - NO ATTRACTION ---
+                if (!isPaused) {
+                    for (let s of strands) {
+                        const cap = s.nodes[0];
+                        if (cap.occupied) continue;
+
+                        const d = Math.hypot(cap.x - this.x, cap.y - this.y);
+                        
+                        // Collision Check
+                        if (d < 20) {
+                            // Probability to bind (Sticky collision)
+                            let pBind = 0.02; // Base probability (Low for mRNA)
+                            if (s.type === 'trans') pBind *= transAffinity; // Boosted probability for Trans
+
+                            if (Math.random() < pBind) {
+                                activeRibosomes.push(new Ribosome(cap, s));
+                                this.dead = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            draw(ctx) {
+                const sx = this.x * cam.zoom + cam.x;
+                const sy = this.y * cam.zoom + cam.y;
+                if(sx<-50||sx>width+50||sy<-50||sy>height+50) return;
+                
+                ctx.beginPath();
+                ctx.fillStyle = 'rgba(241, 196, 15, 0.4)'; 
+                ctx.arc(sx, sy, 4 * cam.zoom, 0, Math.PI*2);
+                ctx.fill();
+            }
+        }
+
+        // --- INIT ---
+        function init() {
+            resize();
+            resetSim();
+            
+            document.getElementById('conc-slider').oninput = e => {
+                ribosomeCountTarget = parseInt(e.target.value);
+                document.getElementById('conc-val').innerText = ribosomeCountTarget > 150 ? "High" : "Low";
+            };
+            document.getElementById('aff-slider').oninput = e => {
+                transAffinity = parseFloat(e.target.value);
+                document.getElementById('aff-val').innerText = transAffinity.toFixed(1) + "x";
+            };
+
+            loop();
+        }
+
+        function resetSim() {
+            strands = []; activeRibosomes = []; ambientRibosomes = []; freeProteins = [];
+            proteinYield = 0;
+            cam.x = width/2; cam.y = height/2; cam.zoom = 0.8;
+
+            mRNA = new Strand('mRNA');
+            const count = 200;
+            for(let i=0; i<count; i++) {
+                const x = (i - count/2) * CONFIG.LINK;
+                const y = Math.sin(i * 0.1) * 50;
+                const n = mRNA.addNode(x, y);
+                if (i === 0) n.isCap = true;
+                if (i > 100 && i < 180) n.isCoding = true;
+                if (i > 20 && i < count-20 && Math.random() < 0.05) n.isAUG = true;
+            }
+            strands.push(mRNA);
+        }
+
+        function addTransRNA() {
+            const candidates = mRNA.nodes.filter(n => n.isAUG && !n.pair);
+            if(candidates.length === 0) return;
+            const target = candidates[Math.floor(Math.random()*candidates.length)];
+            
+            const trans = new Strand('trans');
+            const len = 15;
+            const targetIdx = target.id;
+            
+            for(let i=0; i<len; i++) {
+                let nx, ny;
+                if (i < 5) {
+                    const anchor = mRNA.nodes[targetIdx]; 
+                    nx = anchor.x - (5-i)*10; 
+                    ny = anchor.y - 60 - (5-i)*10;
+                } else {
+                    const bindOffset = i - 5;
+                    const mNode = mRNA.nodes[targetIdx + bindOffset];
+                    if (!mNode) break;
+                    nx = mNode.x; ny = mNode.y - 30;
+                }
+                
+                const n = trans.addNode(nx, ny);
+                if (i === 0) n.isCap = true;
+                
+                if (i >= 5) {
+                    const bindOffset = i - 5;
+                    const mNode = mRNA.nodes[targetIdx + bindOffset];
+                    if(mNode) { n.pair = mNode; mNode.pair = n; }
+                }
+            }
+            strands.push(trans);
+        }
+
+        function update() {
+            if (isPaused) return;
+
+            for (let s of strands) {
+                for (let n of s.nodes) n.update();
+                for(let k=0; k<3; k++) {
+                    for (let i=0; i<s.nodes.length-1; i++) {
+                        const n1 = s.nodes[i], n2 = s.nodes[i+1];
+                        const dx = n1.x-n2.x, dy = n1.y-n2.y;
+                        const dist = Math.sqrt(dx*dx+dy*dy);
+                        const diff = (dist - CONFIG.LINK)/dist * 0.5;
+                        const ox = dx*diff, oy = dy*diff;
+                        n1.x -= ox; n1.y -= oy; n2.x += ox; n2.y += oy;
+                    }
+                }
+                for (let n of s.nodes) {
+                    if (n.pair) {
+                        const dx = n.x - n.pair.x, dy = n.y - n.pair.y;
+                        const dist = Math.sqrt(dx*dx+dy*dy);
+                        const diff = (dist - 15)/dist * 0.1; 
+                        n.x -= dx*diff; n.y -= dy*diff; n.pair.x += dx*diff; n.pair.y += dy*diff;
+                    }
+                }
+            }
+
+            if (ambientRibosomes.length < ribosomeCountTarget) ambientRibosomes.push(new AmbientRibosome());
+            for(let i=ambientRibosomes.length-1; i>=0; i--) {
+                ambientRibosomes[i].update();
+                if(ambientRibosomes[i].dead) ambientRibosomes.splice(i, 1);
+            }
+            for(let i=activeRibosomes.length-1; i>=0; i--) {
+                activeRibosomes[i].update();
+                if(!activeRibosomes[i].active) activeRibosomes.splice(i, 1);
+            }
+
+            for(let i=freeProteins.length-1; i>=0; i--) {
+                let fp = freeProteins[i];
+                fp.life--;
+                for(let p of fp.nodes) { p.x += (Math.random()-0.5); p.y -= 0.5; }
+                if(fp.life <= 0) freeProteins.splice(i, 1);
+            }
+
+            if(drag.active && drag.node) {
+                const wx = (mouseX - cam.x) / cam.zoom;
+                const wy = (mouseY - cam.y) / cam.zoom;
+                drag.node.x += (wx - drag.node.x)*0.2;
+                drag.node.y += (wy - drag.node.y)*0.2;
+                drag.node.ox = drag.node.x; drag.node.oy = drag.node.y;
+            }
+        }
+
+        function draw() {
+            ctx.fillStyle = '#0f0f12';
+            ctx.fillRect(0, 0, width, height);
+
+            for(let r of ambientRibosomes) r.draw(ctx);
+
+            for (let s of strands) {
+                ctx.lineWidth = 2 * cam.zoom;
+                for(let i=0; i<s.nodes.length-1; i++) {
+                    const n = s.nodes[i], next = s.nodes[i+1];
+                    const sx = n.x * cam.zoom + cam.x, sy = n.y * cam.zoom + cam.y;
+                    const nx = next.x * cam.zoom + cam.x, ny = next.y * cam.zoom + cam.y;
+                    const dx = nx - sx, dy = ny - sy;
+                    const len = Math.sqrt(dx*dx+dy*dy);
+                    const px = -dy/len * CONFIG.BASE_H * cam.zoom, py = dx/len * CONFIG.BASE_H * cam.zoom;
+
+                    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx+px, sy+py);
+                    if (n.isCoding) ctx.strokeStyle = '#27ae60';
+                    else if (n.isAUG) ctx.strokeStyle = '#fff';
+                    else ctx.strokeStyle = '#444';
+                    if (n.pair) { ctx.strokeStyle = '#e67e22'; ctx.lineTo(n.pair.x*cam.zoom+cam.x, n.pair.y*cam.zoom+cam.y); }
+                    ctx.stroke();
+                }
+
+                ctx.beginPath();
+                ctx.strokeStyle = s.color;
+                ctx.lineWidth = 3 * cam.zoom;
+                ctx.lineCap = 'round';
+                if(s.nodes.length > 0) {
+                    ctx.moveTo(s.nodes[0].x*cam.zoom+cam.x, s.nodes[0].y*cam.zoom+cam.y);
+                    for(let i=1; i<s.nodes.length; i++) ctx.lineTo(s.nodes[i].x*cam.zoom+cam.x, s.nodes[i].y*cam.zoom+cam.y);
+                }
+                ctx.stroke();
+
+                const cap = s.nodes[0];
+                const cx = cap.x*cam.zoom+cam.x, cy = cap.y*cam.zoom+cam.y;
+                ctx.beginPath(); ctx.fillStyle = s.color; ctx.arc(cx, cy, 5*cam.zoom, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = '#fff'; ctx.font = `bold ${12*cam.zoom}px Arial`;
+                
+                if(s.type === 'trans') {
+                    ctx.fillText("5'", cx - 10*cam.zoom, cy - 15*cam.zoom);
+                } else {
+                    ctx.fillText("5'", cx - 15*cam.zoom, cy - 10*cam.zoom);
+                }
+            }
+
+            for(let fp of freeProteins) {
+                ctx.beginPath();
+                ctx.strokeStyle = `rgba(217, 0, 255, ${fp.life/100})`;
+                ctx.lineWidth = 4 * cam.zoom;
+                const p0 = fp.nodes[0];
+                ctx.moveTo(p0.x*cam.zoom+cam.x, p0.y*cam.zoom+cam.y);
+                for(let p of fp.nodes) ctx.lineTo(p.x*cam.zoom+cam.x, p.y*cam.zoom+cam.y);
+                ctx.stroke();
+            }
+
+            for(let r of activeRibosomes) r.draw(ctx);
+        }
+
+        function drawEnergyGraph() {
+            graphC.width = graphC.offsetWidth; graphC.height = graphC.offsetHeight;
+            let maxStress = 0;
+            for(let r of activeRibosomes) if(r.stress > maxStress) maxStress = r.stress;
+            
+            stressHistory.push(maxStress);
+            if(stressHistory.length > 100) stressHistory.shift();
+            
+            graphCtx.clearRect(0, 0, graphC.width, graphC.height);
+            graphCtx.beginPath();
+            graphCtx.strokeStyle = '#ff4444';
+            graphCtx.lineWidth = 2;
+            
+            for(let i=0; i<stressHistory.length; i++) {
+                const val = stressHistory[i];
+                const h = Math.min(val * 1.0, graphC.height - 5); 
+                const x = i * (graphC.width / 100);
+                const y = graphC.height - h;
+                if(i===0) graphCtx.moveTo(x, y); else graphCtx.lineTo(x, y);
+            }
+            graphCtx.stroke();
+            
+            document.getElementById('stress-val').innerText = maxStress.toFixed(1);
+        }
+
+        function loop() {
+            update();
+            draw();
+            if(!isPaused) drawEnergyGraph();
+            document.getElementById('yield-val').innerText = proteinYield;
+            document.getElementById('active-val').innerText = activeRibosomes.length;
+            requestAnimationFrame(loop);
+        }
+
+        canvas.addEventListener('mousedown', e => {
+            const r = canvas.getBoundingClientRect();
+            mouseX = e.clientX - r.left; mouseY = e.clientY - r.top;
+            if(e.button === 2) { camDrag.active=true; camDrag.x=mouseX; camDrag.y=mouseY; return; }
+
+            const wx = (mouseX - cam.x) / cam.zoom;
+            const wy = (mouseY - cam.y) / cam.zoom;
+            let minD = 30 / cam.zoom;
+            let hit = null;
+            for(let s of strands) for(let n of s.nodes) {
+                if(Math.hypot(n.x-wx, n.y-wy) < minD) { minD = Math.hypot(n.x-wx, n.y-wy); hit = n; }
+            }
+            if(hit) { drag.active=true; drag.node=hit; }
+            else { camDrag.active=true; camDrag.x=mouseX; camDrag.y=mouseY; }
+        });
+
+        window.addEventListener('mousemove', e => {
+            const r = canvas.getBoundingClientRect();
+            mouseX = e.clientX - r.left; mouseY = e.clientY - r.top;
+            if(camDrag.active) {
+                cam.x += mouseX - camDrag.x; cam.y += mouseY - camDrag.y;
+                camDrag.x = mouseX; camDrag.y = mouseY;
+            }
+        });
+
+        window.addEventListener('mouseup', () => { drag.active=false; drag.node=null; camDrag.active=false; });
+        window.addEventListener('wheel', e => { e.preventDefault(); cam.zoom *= e.deltaY>0?0.9:1.1; }, {passive:false});
+        window.addEventListener('contextmenu', e => e.preventDefault());
+        
+        window.resize = () => { width=window.innerWidth; height=window.innerHeight; canvas.width=width; canvas.height=height; };
+        window.addEventListener('resize', window.resize);
+
+        window.addTransRNA = addTransRNA;
+        window.resetSim = resetSim;
+        window.togglePause = () => isPaused = !isPaused;
+
+        init();
+
+    </script>
+</body>
+</html>
